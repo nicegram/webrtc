@@ -12,15 +12,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <string>
+#include <vector>
 
-#include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
+#include "api/environment/environment_factory.h"
 #include "api/units/time_delta.h"
 #include "logging/rtc_event_log/rtc_event_log_parser.h"
 #include "rtc_base/numerics/safe_conversions.h"
-#include "rtc_base/protobuf_utils.h"
 #include "rtc_tools/rtc_event_log_visualizer/analyzer.h"
 #include "rtc_tools/rtc_event_log_visualizer/analyzer_common.h"
 #include "rtc_tools/rtc_event_log_visualizer/plot_base.h"
@@ -31,7 +32,19 @@
 #include "rtc_tools/rtc_event_log_visualizer/proto/chart.pb.h"
 #endif
 
-using webrtc::PacketDirection;
+namespace {
+std::vector<std::string> StrSplit(const std::string& s,
+                                  const std::string& delimiter) {
+  std::vector<std::string> v;
+  size_t pos = 0;
+  while (pos < s.length()) {
+    const std::string token = s.substr(pos, s.find(delimiter, pos) - pos);
+    pos += token.length() + delimiter.length();
+    v.push_back(token);
+  }
+  return v;
+}
+}  // namespace
 
 void analyze_rtc_event_log(const char* log_contents,
                            size_t log_size,
@@ -51,16 +64,10 @@ void analyze_rtc_event_log(const char* log_contents,
     return;
   }
 
-  webrtc::AnalyzerConfig config;
+  webrtc::AnalyzerConfig config(webrtc::CreateEnvironment(), parsed_log,
+                                /*normalize_time=*/true);
   config.window_duration_ = webrtc::TimeDelta::Millis(250);
   config.step_ = webrtc::TimeDelta::Millis(10);
-  if (!parsed_log.start_log_events().empty()) {
-    config.rtc_to_utc_offset_ = parsed_log.start_log_events()[0].utc_time() -
-                                parsed_log.start_log_events()[0].log_time();
-  }
-  config.normalize_time_ = true;
-  config.begin_time_ = parsed_log.first_timestamp();
-  config.end_time_ = parsed_log.last_timestamp();
   if (config.end_time_ < config.begin_time_) {
     std::cerr << "Log end time " << config.end_time_.ms()
               << " not after begin time " << config.begin_time_.ms()
@@ -69,72 +76,28 @@ void analyze_rtc_event_log(const char* log_contents,
     return;
   }
 
-  absl::string_view selection_view(selection, selection_size);
   webrtc::EventLogAnalyzer analyzer(parsed_log, config);
+  analyzer.InitializeMapOfNamedGraphs(/*show_detector_state=*/false,
+                                      /*show_alr_state=*/false,
+                                      /*show_link_capacity=*/false);
+
   webrtc::PlotCollection collection;
+  std::vector<std::string> plot_names =
+      StrSplit(std::string(selection, selection_size), ",");
+  analyzer.CreateGraphsByName(plot_names, &collection);
   collection.SetCallTimeToUtcOffsetMs(config.CallTimeToUtcOffsetMs());
-
-  // Outgoing
-  if (absl::StrContains(selection_view, "outgoing_packet_sizes")) {
-    analyzer.CreatePacketGraph(
-        PacketDirection::kOutgoingPacket,
-        collection.AppendNewPlot("outgoing_packet_sizes"));
-  }
-  if (absl::StrContains(selection_view, "outgoing_stream_bitrate")) {
-    analyzer.CreateStreamBitrateGraph(
-        PacketDirection::kOutgoingPacket,
-        collection.AppendNewPlot("outgoing_stream_bitrate"));
-  }
-  if (absl::StrContains(selection_view, "outgoing_bitrate")) {
-    analyzer.CreateTotalOutgoingBitrateGraph(
-        collection.AppendNewPlot("outgoing_bitrate"),
-        /*show_detector_state*/ true,
-        /*show_alr_state*/ false,
-        /*show_link_capacity*/ true);
-  }
-  if (absl::StrContains(selection_view, "network_delay_feedback")) {
-    analyzer.CreateNetworkDelayFeedbackGraph(
-        collection.AppendNewPlot("network_delay_feedback"));
-  }
-  if (absl::StrContains(selection_view, "fraction_loss_feedback")) {
-    analyzer.CreateFractionLossGraph(
-        collection.AppendNewPlot("fraction_loss_feedback"));
-  }
-
-  // Incoming
-  if (absl::StrContains(selection_view, "incoming_packet_sizes")) {
-    analyzer.CreatePacketGraph(
-        PacketDirection::kIncomingPacket,
-        collection.AppendNewPlot("incoming_packet_sizes"));
-  }
-  if (absl::StrContains(selection_view, "incoming_stream_bitrate")) {
-    analyzer.CreateStreamBitrateGraph(
-        PacketDirection::kIncomingPacket,
-        collection.AppendNewPlot("incoming_stream_bitrate"));
-  }
-  if (absl::StrContains(selection_view, "incoming_bitrate")) {
-    analyzer.CreateTotalIncomingBitrateGraph(
-        collection.AppendNewPlot("incoming_bitrate"));
-  }
-  if (absl::StrContains(selection_view, "incoming_delay")) {
-    analyzer.CreateIncomingDelayGraph(
-        collection.AppendNewPlot("incoming_delay"));
-  }
-  if (absl::StrContains(selection_view, "incoming_loss_rate")) {
-    analyzer.CreateIncomingPacketLossGraph(
-        collection.AppendNewPlot("incoming_loss_rate"));
-  }
 
   webrtc::analytics::ChartCollection proto_charts;
   collection.ExportProtobuf(&proto_charts);
   std::string serialized_charts = proto_charts.SerializeAsString();
-  if (rtc::checked_cast<uint32_t>(serialized_charts.size()) > *output_size) {
+  if (webrtc::checked_cast<uint32_t>(serialized_charts.size()) > *output_size) {
     std::cerr << "Serialized charts larger than available output buffer: "
-              << serialized_charts.size() << " vs " << *output_size;
+              << serialized_charts.size() << " vs " << *output_size
+              << std::endl;
     *output_size = 0;
     return;
   }
 
   memcpy(output, serialized_charts.data(), serialized_charts.size());
-  *output_size = rtc::checked_cast<uint32_t>(serialized_charts.size());
+  *output_size = webrtc::checked_cast<uint32_t>(serialized_charts.size());
 }

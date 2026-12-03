@@ -7,43 +7,52 @@
  *  in the file PATENTS.  All contributing project authors may
  *  be found in the AUTHORS file in the root of the source tree.
  */
+
 #import "RTCNetworkMonitor+Private.h"
+
 #import <Network/Network.h>
+
 #import "base/RTCLogging.h"
 #import "helpers/RTCDispatcher+Private.h"
+
 #include "rtc_base/string_utils.h"
+
 namespace {
-rtc::AdapterType AdapterTypeFromInterfaceType(
+
+webrtc::AdapterType AdapterTypeFromInterfaceType(
     nw_interface_type_t interfaceType) {
-  rtc::AdapterType adapterType = rtc::ADAPTER_TYPE_UNKNOWN;
+  webrtc::AdapterType adapterType = webrtc::ADAPTER_TYPE_UNKNOWN;
   switch (interfaceType) {
     case nw_interface_type_other:
-      adapterType = rtc::ADAPTER_TYPE_UNKNOWN;
+      adapterType = webrtc::ADAPTER_TYPE_UNKNOWN;
       break;
     case nw_interface_type_wifi:
-      adapterType = rtc::ADAPTER_TYPE_WIFI;
+      adapterType = webrtc::ADAPTER_TYPE_WIFI;
       break;
     case nw_interface_type_cellular:
-      adapterType = rtc::ADAPTER_TYPE_CELLULAR;
+      adapterType = webrtc::ADAPTER_TYPE_CELLULAR;
       break;
     case nw_interface_type_wired:
-      adapterType = rtc::ADAPTER_TYPE_ETHERNET;
+      adapterType = webrtc::ADAPTER_TYPE_ETHERNET;
       break;
     case nw_interface_type_loopback:
-      adapterType = rtc::ADAPTER_TYPE_LOOPBACK;
+      adapterType = webrtc::ADAPTER_TYPE_LOOPBACK;
       break;
     default:
-      adapterType = rtc::ADAPTER_TYPE_UNKNOWN;
+      adapterType = webrtc::ADAPTER_TYPE_UNKNOWN;
       break;
   }
   return adapterType;
 }
+
 }  // namespace
+
 @implementation RTCNetworkMonitor {
   webrtc::NetworkMonitorObserver *_observer;
   nw_path_monitor_t _pathMonitor;
   dispatch_queue_t _monitorQueue;
 }
+
 - (instancetype)initWithObserver:(webrtc::NetworkMonitorObserver *)observer {
   RTC_DCHECK(observer);
   self = [super init];
@@ -73,22 +82,23 @@ rtc::AdapterType AdapterTypeFromInterfaceType(
         } else if (status == nw_path_status_satisfiable) {
           RTCLog(@"NW path monitor status: satisfiable.");
         }
-        std::map<std::string, rtc::AdapterType, rtc::AbslStringViewCmp>
+        std::map<std::string, webrtc::AdapterType, webrtc::AbslStringViewCmp>
             owned_map;
         auto map = &owned_map;  // Capture raw pointer for Objective-C block
         nw_path_enumerate_interfaces(path, ^(nw_interface_t interface) {
           const char *name = nw_interface_get_name(interface);
           nw_interface_type_t interfaceType = nw_interface_get_type(interface);
           RTCLog(@"NW path monitor available interface: %s", name);
-          rtc::AdapterType adapterType =
+          webrtc::AdapterType adapterType =
               AdapterTypeFromInterfaceType(interfaceType);
           map->emplace(name, adapterType);
           return true;
         });
         @synchronized(strongSelf) {
-          webrtc::NetworkMonitorObserver *observer = strongSelf->_observer;
-          if (observer) {
-            observer->OnPathUpdate(std::move(owned_map));
+          webrtc::NetworkMonitorObserver *strongObserver =
+              strongSelf->_observer;
+          if (strongObserver) {
+            strongObserver->OnPathUpdate(std::move(owned_map));
           }
         }
       });
@@ -101,6 +111,7 @@ rtc::AdapterType AdapterTypeFromInterfaceType(
   }
   return self;
 }
+
 - (void)cancel {
   if (@available(iOS 12, *)) {
     nw_path_monitor_cancel(_pathMonitor);
@@ -112,7 +123,9 @@ rtc::AdapterType AdapterTypeFromInterfaceType(
     _observer = nil;
   }
 }
+
 - (void)dealloc {
   [self cancel];
 }
+
 @end
