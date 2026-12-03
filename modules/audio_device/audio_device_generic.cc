@@ -12,6 +12,10 @@
 
 #include <cstdint>
 
+// MARK: Nicegram NCG-5828 call recording
+#include "rtc_base/logging.h"
+//
+
 namespace webrtc {
 
 bool AudioDeviceGeneric::BuiltInAECIsAvailable() const {
