@@ -10,13 +10,13 @@
 
 #include "test/rtp_file_writer.h"
 
-#include <stdint.h>
-#include <stdio.h>
-
+#include <cstdint>
+#include <cstdio>
+#include <optional>
 #include <string>
 
-#include "absl/types/optional.h"
 #include "rtc_base/checks.h"
+#include "test/rtp_file_reader.h"
 
 namespace webrtc {
 namespace test {
@@ -29,13 +29,13 @@ static const char kFirstLine[] = "#!rtpplay1.0 0.0.0.0/0\n";
 class RtpDumpWriter : public RtpFileWriter {
  public:
   explicit RtpDumpWriter(FILE* file) : file_(file) {
-    RTC_CHECK(file_ != NULL);
+    RTC_CHECK(file_ != nullptr);
     Init();
   }
   ~RtpDumpWriter() override {
-    if (file_ != NULL) {
+    if (file_ != nullptr) {
       fclose(file_);
-      file_ = NULL;
+      file_ = nullptr;
     }
   }
 
@@ -46,14 +46,14 @@ class RtpDumpWriter : public RtpFileWriter {
     if (!first_packet_time_) {
       first_packet_time_ = packet->time_ms;
     }
-    uint16_t len = static_cast<uint16_t>(packet->length + kPacketHeaderSize);
+    uint16_t len = static_cast<uint16_t>(packet->length() + kPacketHeaderSize);
     uint16_t plen = static_cast<uint16_t>(packet->original_length);
     uint32_t offset = packet->time_ms - *first_packet_time_;
     RTC_CHECK(WriteUint16(len));
     RTC_CHECK(WriteUint16(plen));
     RTC_CHECK(WriteUint32(offset));
-    return fwrite(packet->data, sizeof(uint8_t), packet->length, file_) ==
-           packet->length;
+    return fwrite(packet->buffer.data(), sizeof(uint8_t), packet->length(),
+                  file_) == packet->length();
   }
 
  private:
@@ -92,22 +92,22 @@ class RtpDumpWriter : public RtpFileWriter {
   }
 
   FILE* file_;
-  absl::optional<uint32_t> first_packet_time_;
+  std::optional<uint32_t> first_packet_time_;
 };
 
 RtpFileWriter* RtpFileWriter::Create(FileFormat format,
                                      const std::string& filename) {
   FILE* file = fopen(filename.c_str(), "wb");
-  if (file == NULL) {
+  if (file == nullptr) {
     printf("ERROR: Can't open file: %s\n", filename.c_str());
-    return NULL;
+    return nullptr;
   }
   switch (format) {
     case kRtpDump:
       return new RtpDumpWriter(file);
   }
   fclose(file);
-  return NULL;
+  return nullptr;
 }
 
 }  // namespace test

@@ -11,16 +11,23 @@
 #ifndef AUDIO_DEVICE_AUDIO_DEVICE_GENERIC_H_
 #define AUDIO_DEVICE_AUDIO_DEVICE_GENERIC_H_
 
-#include <stdint.h>
+#include <cstdint>
 
+#include "api/audio/audio_device.h"
+#include "api/audio/audio_device_defines.h"
 #include "modules/audio_device/audio_device_buffer.h"
-#include "modules/audio_device/include/audio_device.h"
-#include "modules/audio_device/include/audio_device_defines.h"
 
 namespace webrtc {
 
 class AudioDeviceGeneric {
  public:
+  // MARK: Nicegram NCG-5828 call recording
+  using CompletionRecorderCallback = std::function<void(const std::string& outputFilePath,
+                                                        double durationInSeconds,
+                                                        size_t rawDataSize)>;
+    
+  using RecorderErrorCallback = std::function<void(const std::string& error)>;
+  //
   // For use with UMA logging. Must be kept in sync with histograms.xml in
   // Chrome, located at
   // https://cs.chromium.org/chromium/src/tools/metrics/histograms/histograms.xml
@@ -135,6 +142,11 @@ class AudioDeviceGeneric {
   virtual int GetRecordAudioParameters(AudioParameters* params) const;
 #endif  // WEBRTC_IOS
 
+  // MARK: Nicegram NCG-5828 call recording
+  virtual void StartNicegramRecording(const CompletionRecorderCallback& callback, const RecorderErrorCallback &errorCallback);
+  virtual void StopNicegramRecording(bool synchronous = false);
+  //
+    
   virtual void AttachAudioBuffer(AudioDeviceBuffer* audioBuffer) = 0;
 
   virtual ~AudioDeviceGeneric() {}

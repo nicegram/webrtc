@@ -10,57 +10,63 @@
 
 #include "modules/audio_device/audio_device_generic.h"
 
+#include <cstdint>
+
+// MARK: Nicegram NCG-5828 call recording
 #include "rtc_base/logging.h"
+//
 
 namespace webrtc {
 
 bool AudioDeviceGeneric::BuiltInAECIsAvailable() const {
-  RTC_LOG_F(LS_ERROR) << "Not supported on this platform";
   return false;
 }
 
-int32_t AudioDeviceGeneric::EnableBuiltInAEC(bool enable) {
-  RTC_LOG_F(LS_ERROR) << "Not supported on this platform";
+int32_t AudioDeviceGeneric::EnableBuiltInAEC(bool /* enable */) {
   return -1;
 }
 
 bool AudioDeviceGeneric::BuiltInAGCIsAvailable() const {
-  RTC_LOG_F(LS_ERROR) << "Not supported on this platform";
   return false;
 }
 
-int32_t AudioDeviceGeneric::EnableBuiltInAGC(bool enable) {
-  RTC_LOG_F(LS_ERROR) << "Not supported on this platform";
+int32_t AudioDeviceGeneric::EnableBuiltInAGC(bool /* enable */) {
   return -1;
 }
 
 bool AudioDeviceGeneric::BuiltInNSIsAvailable() const {
-  RTC_LOG_F(LS_ERROR) << "Not supported on this platform";
   return false;
 }
 
-int32_t AudioDeviceGeneric::EnableBuiltInNS(bool enable) {
-  RTC_LOG_F(LS_ERROR) << "Not supported on this platform";
+int32_t AudioDeviceGeneric::EnableBuiltInNS(bool /* enable */) {
   return -1;
 }
 
 int32_t AudioDeviceGeneric::GetPlayoutUnderrunCount() const {
-  RTC_LOG_F(LS_ERROR) << "Not supported on this platform";
   return -1;
 }
 
 #if defined(WEBRTC_IOS)
 int AudioDeviceGeneric::GetPlayoutAudioParameters(
     AudioParameters* params) const {
-  RTC_LOG_F(LS_ERROR) << "Not supported on this platform";
   return -1;
 }
 
 int AudioDeviceGeneric::GetRecordAudioParameters(
     AudioParameters* params) const {
-  RTC_LOG_F(LS_ERROR) << "Not supported on this platform";
   return -1;
 }
 #endif  // WEBRTC_IOS
+
+// MARK: Nicegram NCG-5828 call recording
+
+void AudioDeviceGeneric::StartNicegramRecording(const CompletionRecorderCallback& callback, const RecorderErrorCallback &errorCallback) {
+    RTC_LOG_F(LS_ERROR) << "Not supported on this platform";
+}
+
+void AudioDeviceGeneric::StopNicegramRecording(bool synchronous) {
+    RTC_LOG_F(LS_ERROR) << "Not supported on this platform";
+}
+//
 
 }  // namespace webrtc

@@ -13,28 +13,40 @@
 import argparse
 import base64
 import collections
+import collections.abc
 import logging
 import os
 import re
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
 
 
-def FindSrcDirPath():
-    """Returns the abs path to the src/ dir of the project."""
-    src_dir = os.path.dirname(os.path.abspath(__file__))
-    while os.path.basename(src_dir) != 'src':
-        src_dir = os.path.normpath(os.path.join(src_dir, os.pardir))
-    return src_dir
+def FindRootPath():
+    """Returns the absolute path to the highest level repo root.
+
+    If this repo is checked out as a submodule of the chromium/src
+    superproject, this returns the superproect root. Otherwise, it returns the
+    webrtc/src repo root.
+    """
+    root_dir = os.path.dirname(os.path.abspath(__file__))
+    while not (os.path.exists(os.path.join(root_dir, 'DEPS'))
+               and os.path.exists(os.path.join(root_dir, '.git'))):
+        par_dir = os.path.normpath(os.path.join(root_dir, os.pardir))
+        if par_dir == root_dir:
+            raise RuntimeError('Could not find the repo root.')
+        root_dir = par_dir
+    return root_dir
+
 
 
 # Skip these dependencies (list without solution name prefix).
 DONT_AUTOROLL_THESE = [
     'src/examples/androidtests/third_party/gradle',
-    # Disable the roll of 'android_ndk' as it won't appear in chromium DEPS.
-    'src/third_party/android_ndk',
     'src/third_party/mockito/src',
+    'src/third_party/protobuf-javascript',
 ]
 
 # These dependencies are missing in chromium/src/DEPS, either unused or already
@@ -48,9 +60,8 @@ WEBRTC_ONLY_DEPS = [
     'src/ios',
     'src/testing',
     'src/third_party',
-    'src/third_party/clang_format/script',
     'src/third_party/gtest-parallel',
-    'src/third_party/pipewire/linux-amd64',
+    'src/third_party/wireplumber/linux-amd64',
     'src/tools',
 ]
 
@@ -65,8 +76,8 @@ CLANG_REVISION_RE = re.compile(r'^CLANG_REVISION = \'([-0-9a-z]+)\'$')
 ROLL_BRANCH_NAME = 'roll_chromium_revision'
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-CHECKOUT_SRC_DIR = FindSrcDirPath()
-CHECKOUT_ROOT_DIR = os.path.realpath(os.path.join(CHECKOUT_SRC_DIR, os.pardir))
+CHECKOUT_ROOT_DIR = FindRootPath()
+GCLIENT_ROOT_DIR = os.path.realpath(os.path.join(CHECKOUT_ROOT_DIR, os.pardir))
 
 # Copied from tools/android/roll/android_deps/.../BuildConfigGenerator.groovy.
 ANDROID_DEPS_START = r'=== ANDROID_DEPS Generated Code Start ==='
@@ -76,24 +87,32 @@ ANDROID_DEPS_PATH = 'src/third_party/android_deps/'
 
 NOTIFY_EMAIL = 'webrtc-trooper@grotations.appspotmail.com'
 
-sys.path.append(os.path.join(CHECKOUT_SRC_DIR, 'build'))
+GCS_OBJECTS_ERROR = (
+    'The number of objects in %s is different between '
+    'Chromium\'s DEPS and WebRTC\'s DEPS. They must be the same.\n'
+    'Old: %s\nNew: %s\n'
+    'Manually update the DEPS file and add appropriate conditions for any new '
+    'objects. Note that the order of objects matter and must be the same as in '
+    'Chromium.')
+
+sys.path.append(os.path.join(CHECKOUT_ROOT_DIR, 'build'))
 import find_depot_tools
 
 find_depot_tools.add_depot_tools_to_path()
-
-CLANG_UPDATE_SCRIPT_URL_PATH = 'tools/clang/scripts/update.py'
-CLANG_UPDATE_SCRIPT_LOCAL_PATH = os.path.join(CHECKOUT_SRC_DIR, 'tools',
-                                              'clang', 'scripts', 'update.py')
+import gclient_eval
 
 DepsEntry = collections.namedtuple('DepsEntry', 'path url revision')
 ChangedDep = collections.namedtuple('ChangedDep',
                                     'path url current_rev new_rev')
 CipdDepsEntry = collections.namedtuple('CipdDepsEntry', 'path packages')
+GcsDepsEntry = collections.namedtuple('GcsDepsEntry', 'path bucket objects')
 VersionEntry = collections.namedtuple('VersionEntry', 'version')
 ChangedCipdPackage = collections.namedtuple(
     'ChangedCipdPackage', 'path package current_version new_version')
 ChangedVersionEntry = collections.namedtuple(
     'ChangedVersionEntry', 'path current_version new_version')
+ChangedGcsPackage = collections.namedtuple(
+    'ChangedGcsPackage', 'path setdep_arg current_version new_version')
 
 ChromiumRevisionUpdate = collections.namedtuple('ChromiumRevisionUpdate',
                                                 ('current_chromium_rev '
@@ -104,29 +123,37 @@ class RollError(Exception):
     pass
 
 
-def StrExpansion():
-    return lambda str_value: str_value
+def _ToPlainTypes(value):
+    """Converts values returned by gclient_eval to plain Python types.
+
+    gclient_eval returns dict-like objects and wraps Str() values in
+    gclient_eval.ConstantString; the rest of this script expects plain dicts
+    and strings.
+    """
+    if isinstance(value, gclient_eval.ConstantString):
+        return value.value
+    if isinstance(value, collections.abc.Mapping):
+        return {key: _ToPlainTypes(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_ToPlainTypes(val) for val in value)
+    return value
 
 
-def VarLookup(local_scope):
-    return lambda var_name: local_scope['vars'][var_name]
+def ParseDepsDict(deps_content, filename='<unknown>'):
+    """Parses the content of a DEPS file into a dict.
 
-
-def ParseDepsDict(deps_content):
-    local_scope = {}
-    global_scope = {
-        'Str': StrExpansion(),
-        'Var': VarLookup(local_scope),
-        'deps_os': {},
-    }
-    exec(deps_content, global_scope, local_scope)
-    return local_scope
+    The content may come from the network (e.g. Chromium's DEPS file), so it
+    must never be executed. gclient_eval only accepts the restricted subset of
+    Python that DEPS files are allowed to use (assignments of literals, Str()
+    and Var()) and raises an error for anything else.
+    """
+    return _ToPlainTypes(gclient_eval.Exec(deps_content, filename))
 
 
 def ParseLocalDepsFile(filename):
     with open(filename, 'rb') as f:
         deps_content = f.read().decode('utf-8')
-    return ParseDepsDict(deps_content)
+    return ParseDepsDict(deps_content, filename)
 
 
 def ParseCommitPosition(commit_message):
@@ -151,7 +178,7 @@ def _RunCommand(command,
     Returns:
       A tuple containing the stdout and stderr outputs as strings.
     """
-    working_dir = working_dir or CHECKOUT_SRC_DIR
+    working_dir = working_dir or CHECKOUT_ROOT_DIR
     logging.debug('CMD: %s CWD: %s', ' '.join(command), working_dir)
     env = os.environ.copy()
     if extra_env:
@@ -175,6 +202,12 @@ def _RunCommand(command,
                       err_output)
         sys.exit(p.returncode)
     return std_output, err_output
+
+
+def _IsExistingDir(path):
+    """Returns True if `path` exists and is a dir.
+    """
+    return os.path.isdir(path)
 
 
 def _GetBranches():
@@ -223,22 +256,28 @@ def ReadRemoteCrCommit(revision):
     return _ReadGitilesContent(CHROMIUM_COMMIT_TEMPLATE % revision)
 
 
-def ReadUrlContent(url):
-    """Connect to a remote host and read the contents.
+def ReadUrlContent(url, retry_limit=3, retry_delay_seconds=5):
+    """Connect to a remote host and read the contents with retries.
 
     Args:
       url: URL to connect to.
+      retry_limit: Number of retry attempts.
+      retry_delay_seconds: Delay between retries in seconds.
     Returns:
       A list of lines.
     """
-    conn = urllib.request.urlopen(url)
-    try:
-        return conn.readlines()
-    except IOError as e:
-        logging.exception('Error connecting to %s. Error: %s', url, e)
-        raise
-    finally:
-        conn.close()
+    for _ in range(retry_limit):
+        conn = None
+        try:
+            conn = urllib.request.urlopen(url)
+            return conn.readlines()
+        except (urllib.error.URLError, IOError) as e:
+            logging.warning('Error connecting to %s: %s.', url, e)
+            time.sleep(retry_delay_seconds)
+        finally:
+            if conn:
+                conn.close()
+    raise RollError('Failed to read %s after %d retries.' % (url, retry_limit))
 
 
 def GetMatchingDepsEntries(depsentry_dict, dir_path):
@@ -278,6 +317,9 @@ def BuildDepsentryDict(deps_dict):
                 dep = {'url': dep}
             if dep.get('dep_type') == 'cipd':
                 result[path] = CipdDepsEntry(path, dep['packages'])
+            elif dep.get('dep_type') == 'gcs':
+                result[path] = GcsDepsEntry(path, dep['bucket'],
+                                            dep['objects'])
             else:
                 if '@' not in dep['url']:
                     url, revision = dep['url'], 'HEAD'
@@ -299,6 +341,25 @@ def BuildDepsentryDict(deps_dict):
         AddDepsEntries(deps_dict.get('deps_os', {}).get(deps_os, {}))
     AddVersionEntry(deps_dict.get('vars', {}))
     return result
+
+
+def _FindChangedGcsPackage(path, old_pkg, new_pkg):
+    old_object_names = [x['object_name'] for x in old_pkg.objects]
+    new_object_names = [x['object_name'] for x in new_pkg.objects]
+    assert len(old_pkg.objects) == len(
+        new_pkg.objects), (GCS_OBJECTS_ERROR %
+                           (path, old_object_names, new_object_names))
+    if old_object_names != new_object_names:
+        objects = [
+            ','.join([
+                o['object_name'], o['sha256sum'],
+                str(o['size_bytes']),
+                str(o['generation'])
+            ]) for o in new_pkg.objects
+        ]
+        setdep_arg = '%s@%s' % (path, '?'.join(objects))
+        yield ChangedGcsPackage(path, setdep_arg, ','.join(old_object_names),
+                                ','.join(new_object_names))
 
 
 def _FindChangedCipdPackages(path, old_pkgs, new_pkgs):
@@ -440,6 +501,12 @@ def CalculateChangedDeps(webrtc_deps, new_cr_deps):
                                              cr_deps_entry.packages))
                 continue
 
+            if isinstance(cr_deps_entry, GcsDepsEntry):
+                result.extend(
+                    _FindChangedGcsPackage(path, webrtc_deps_entry,
+                                           cr_deps_entry))
+                continue
+
             if isinstance(cr_deps_entry, VersionEntry):
                 result.extend(
                     _FindChangedVars(path, webrtc_deps_entry.version,
@@ -471,26 +538,6 @@ def CalculateChangedDeps(webrtc_deps, new_cr_deps):
     return sorted(result)
 
 
-def CalculateChangedClang(new_cr_rev):
-
-    def GetClangRev(lines):
-        for line in lines:
-            match = CLANG_REVISION_RE.match(line)
-            if match:
-                return match.group(1)
-        raise RollError('Could not parse Clang revision!')
-
-    with open(CLANG_UPDATE_SCRIPT_LOCAL_PATH, 'r') as f:
-        current_lines = f.readlines()
-    current_rev = GetClangRev(current_lines)
-
-    new_clang_update_py = ReadRemoteCrFile(CLANG_UPDATE_SCRIPT_URL_PATH,
-                                           new_cr_rev).splitlines()
-    new_rev = GetClangRev(new_clang_update_py)
-    return ChangedDep(CLANG_UPDATE_SCRIPT_LOCAL_PATH, None, current_rev,
-                      new_rev)
-
-
 def GenerateCommitMessage(
         rev_update,
         current_commit_pos,
@@ -498,7 +545,6 @@ def GenerateCommitMessage(
         changed_deps_list,
         added_deps_paths=None,
         removed_deps_paths=None,
-        clang_change=None,
 ):
     current_cr_rev = rev_update.current_chromium_rev[0:10]
     new_cr_rev = rev_update.new_chromium_rev[0:10]
@@ -523,6 +569,9 @@ def GenerateCommitMessage(
             if isinstance(c, ChangedCipdPackage):
                 commit_msg.append('* %s: %s..%s' %
                                   (c.path, c.current_version, c.new_version))
+            elif isinstance(c, ChangedGcsPackage):
+                commit_msg.append('* %s: %s..%s' %
+                                  (c.path, c.current_version, c.new_version))
             elif isinstance(c, ChangedVersionEntry):
                 commit_msg.append('* %s_version: %s..%s' %
                                   (c.path, c.current_version, c.new_version))
@@ -544,15 +593,6 @@ def GenerateCommitMessage(
         commit_msg.append('DEPS diff: %s\n' % change_url)
     else:
         commit_msg.append('No dependencies changed.')
-
-    if clang_change and clang_change.current_rev != clang_change.new_rev:
-        commit_msg.append('Clang version changed %s:%s' %
-                          (clang_change.current_rev, clang_change.new_rev))
-        change_url = CHROMIUM_FILE_TEMPLATE % (rev_interval,
-                                               CLANG_UPDATE_SCRIPT_URL_PATH)
-        commit_msg.append('Details: %s\n' % change_url)
-    else:
-        commit_msg.append('No update to Clang.\n')
 
     commit_msg.append('BUG=None')
     return '\n'.join(commit_msg)
@@ -595,8 +635,8 @@ def UpdateDepsFile(deps_filename, rev_update, changed_deps, new_cr_content):
         # ChangedVersionEntry types are already been processed.
         if isinstance(dep, ChangedVersionEntry):
             continue
-        local_dep_dir = os.path.join(CHECKOUT_ROOT_DIR, dep.path)
-        if not os.path.isdir(local_dep_dir):
+        local_dep_dir = os.path.join(GCLIENT_ROOT_DIR, dep.path)
+        if not _IsExistingDir(local_dep_dir):
             raise RollError(
                 'Cannot find local directory %s. Either run\n'
                 'gclient sync --deps=all\n'
@@ -605,12 +645,13 @@ def UpdateDepsFile(deps_filename, rev_update, changed_deps, new_cr_content):
                 'target_os = ["android", "unix", "mac", "ios", "win"];\n'
                 'Then run "gclient sync" again.' % local_dep_dir)
         if isinstance(dep, ChangedCipdPackage):
-            package = dep.package.format()  # Eliminate double curly brackets
-            update = '%s:%s@%s' % (dep.path, package, dep.new_version)
+            update = '%s:%s@%s' % (dep.path, dep.package, dep.new_version)
+        elif isinstance(dep, ChangedGcsPackage):
+            update = dep.setdep_arg
         else:
             update = '%s@%s' % (dep.path, dep.new_rev)
         _RunCommand(['gclient', 'setdep', '--revision', update],
-                    working_dir=CHECKOUT_SRC_DIR)
+                    working_dir=CHECKOUT_ROOT_DIR)
 
 
 def _IsTreeClean():
@@ -778,7 +819,7 @@ def main():
     if not opts.ignore_unclean_workdir:
         _EnsureUpdatedMainBranch(opts.dry_run)
 
-    deps_filename = os.path.join(CHECKOUT_SRC_DIR, 'DEPS')
+    deps_filename = os.path.join(CHECKOUT_ROOT_DIR, 'DEPS')
     webrtc_deps = ParseLocalDepsFile(deps_filename)
 
     rev_update = GetRollRevisionRanges(opts, webrtc_deps)
@@ -789,7 +830,9 @@ def main():
         ReadRemoteCrCommit(rev_update.new_chromium_rev))
 
     new_cr_content = ReadRemoteCrFile('DEPS', rev_update.new_chromium_rev)
-    new_cr_deps = ParseDepsDict(new_cr_content)
+    new_cr_deps = ParseDepsDict(
+        new_cr_content,
+        CHROMIUM_FILE_TEMPLATE % (rev_update.new_chromium_rev, 'DEPS'))
     changed_deps = CalculateChangedDeps(webrtc_deps, new_cr_deps)
     # Discard other deps, assumed to be chromium-only dependencies.
     new_generated_android_deps, _ = FindAddedDeps(webrtc_deps, new_cr_deps)
@@ -800,15 +843,13 @@ def main():
                         'Remove them or add them to either '
                         'WEBRTC_ONLY_DEPS or DONT_AUTOROLL_THESE.' %
                         other_deps)
-    clang_change = CalculateChangedClang(rev_update.new_chromium_rev)
     commit_msg = GenerateCommitMessage(
         rev_update,
         current_commit_pos,
         new_commit_pos,
         changed_deps,
         added_deps_paths=new_generated_android_deps,
-        removed_deps_paths=removed_generated_android_deps,
-        clang_change=clang_change)
+        removed_deps_paths=removed_generated_android_deps)
     logging.debug('Commit message:\n%s', commit_msg)
 
     _CreateRollBranch(opts.dry_run)
